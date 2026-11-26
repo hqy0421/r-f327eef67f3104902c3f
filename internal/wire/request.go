@@ -72,6 +72,15 @@ type StatsRequest struct{}
 
 func (*StatsRequest) Op() Op { return OpStats }
 
+// IncrRequest carries an INCR command: add Delta to the integer counter at
+// Key and return the resulting total.
+type IncrRequest struct {
+	Key   []byte
+	Delta int64
+}
+
+func (*IncrRequest) Op() Op { return OpIncr }
+
 // DecodeRequest parses a request body (the bytes after the opcode in a
 // frame) into a Request. The opcode is passed separately because the
 // caller has already read the frame.
@@ -110,6 +119,8 @@ func DecodeRequest(op Op, body []byte) (Request, error) {
 			return nil, asProtocolErr("STATS: expected empty body, got %d bytes", len(body))
 		}
 		return &StatsRequest{}, nil
+	case OpIncr:
+		return decodeIncr(body)
 	default:
 		return nil, asProtocolErr("unknown opcode 0x%02x", uint8(op))
 	}
@@ -291,6 +302,31 @@ func decodeReadKeyRange(body []byte) (*ReadKeyRangeRequest, error) {
 	return req, nil
 }
 
+// decodeIncr parses `u32 klen | key | i64 delta`. Unlike READKEYRANGE, the
+// key is required (klen >= 1) and the delta must always be present, so the
+// body length is exact.
+func decodeIncr(body []byte) (*IncrRequest, error) {
+	if len(body) < 4 {
+		return nil, asProtocolErr("INCR: truncated key_len header (have %d, want >=4)", len(body))
+	}
+	klen := binary.BigEndian.Uint32(body[0:4])
+	if klen < 1 {
+		return nil, asProtocolErr("INCR: empty key")
+	}
+	if klen > MaxKeyLen {
+		return nil, asProtocolErr("INCR: key_len=%d exceeds max=%d", klen, MaxKeyLen)
+	}
+	want := 4 + uint64(klen) + 8
+	if uint64(len(body)) != want {
+		return nil, asProtocolErr("INCR: body length %d does not match (key_len=%d, want %d)", len(body), klen, want)
+	}
+	key := make([]byte, klen)
+	copy(key, body[4:4+klen])
+	deltaOff := 4 + int(klen)
+	delta := int64(binary.BigEndian.Uint64(body[deltaOff : deltaOff+8]))
+	return &IncrRequest{Key: key, Delta: delta}, nil
+}
+
 // EncodeRequest encodes a Request into a full frame (length-prefixed). This
 // is used by tests and clients; the server only decodes requests. Returns
 // an error if any field exceeds its wire limit.
@@ -330,6 +366,8 @@ func encodeRequestBody(req Request) ([]byte, error) {
 		return nil, nil
 	case *StatsRequest:
 		return nil, nil
+	case *IncrRequest:
+		return encodeIncr(r)
 	default:
 		return nil, asProtocolErr("unknown request type %T", req)
 	}
@@ -418,6 +456,17 @@ func encodeReadKeyRange(r *ReadKeyRangeRequest) ([]byte, error) {
 	off := 4 + len(r.Start)
 	binary.BigEndian.PutUint32(buf[off:off+4], uint32(len(r.End)))
 	copy(buf[off+4:], r.End)
+	return buf, nil
+}
+
+func encodeIncr(r *IncrRequest) ([]byte, error) {
+	if err := checkKey(r.Key, "INCR"); err != nil {
+		return nil, err
+	}
+	buf := make([]byte, 4+len(r.Key)+8)
+	binary.BigEndian.PutUint32(buf[0:4], uint32(len(r.Key)))
+	copy(buf[4:], r.Key)
+	binary.BigEndian.PutUint64(buf[4+len(r.Key):], uint64(r.Delta))
 	return buf, nil
 }
 

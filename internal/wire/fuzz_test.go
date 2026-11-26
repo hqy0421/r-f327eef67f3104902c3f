@@ -24,6 +24,8 @@ func FuzzDecodeRequest(f *testing.F) {
 		&ReadKeyRangeRequest{Start: []byte("a"), End: []byte("z")},
 		&PingRequest{},
 		&StatsRequest{},
+		&IncrRequest{Key: []byte("c"), Delta: 1},
+		&IncrRequest{Key: []byte("c"), Delta: -1},
 	}
 	for _, s := range seeds {
 		body, err := encodeRequestBody(s)

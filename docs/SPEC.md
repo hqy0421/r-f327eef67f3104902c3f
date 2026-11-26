@@ -40,6 +40,7 @@ their bytes between the API call and the platter.
 - Background compaction with hint files.
 - Crash recovery on `Open`.
 - The five required API operations: `Put`, `Read`, `ReadKeyRange`, `BatchPut`, `Delete`.
+- An atomic integer-counter operation, `Incr` (§4.6), layered on top of `Put`.
 - TCP server with a custom length-prefixed binary protocol.
 - A minimal CLI client.
 - Async single-leader replication — **planned bonus branch only**; integration point documented here, not implemented on `main`.
@@ -153,6 +154,38 @@ rather than a key+value pair. See §7.1 for the exhaustive record table.
 - Appends a tombstone record. Idempotent.
 - Returns `nil` even if the key did not exist (no read-before-delete).
 - Tombstones are reclaimed by compaction (§7.3) after a grace period.
+
+### 4.6 `Incr(key, delta int64) → (int64, error)`
+
+Atomically adds a signed `delta` to the integer counter stored at `key` and
+returns the total **after this submission**.
+
+- **Atomicity.** The read-modify-write is performed on the single writer
+  goroutine, so concurrent `Incr` calls on the same key serialise and each
+  delta is counted exactly once. Each successful response carries the value
+  that resulted from *that* call's delta applied to the running total; no two
+  concurrent callers receive the same post-value. (A client-side
+  read-then-write-back loop loses increments; `Incr` exists to make that a
+  single round trip.)
+- **Representation.** The counter is stored as ordinary decimal text (`"42"`,
+  `"-7"`) via a normal PUT record. It therefore reads back through `Read`,
+  `ReadKeyRange`, compaction, and recovery like any other value — no new
+  record flag, hint, or manifest change.
+- **New keys** start at zero: `Incr` on an absent key treats the current value
+  as `0`, so the result equals `delta`.
+- **Validation.**
+  - The existing value must parse as a base-10 `int64` (`strconv.ParseInt`
+    semantics: an optional leading `+`/`-`, no surrounding whitespace, no
+    `_` separators, no hex/float). A non-integer value, or an empty value, is
+    rejected with `ErrCounterNotInteger` and **left untouched**.
+  - The result must fit in `int64`; a `delta` that would overflow or underflow
+    is rejected with `ErrCounterOverflow` and the stored value is **left
+    untouched** (no record is appended). The boundary values themselves
+    (`math.MaxInt64`, `math.MinInt64`) are reachable.
+- **Delete resets the counter.** After `Delete(key)`, the next `Incr` sees the
+  key as absent and restarts from zero.
+- **Empty / oversize keys** are rejected with `ErrEmptyKey` / `ErrKeyTooLarge`
+  like every other mutating call.
 
 ## 5. Non-functional requirements
 

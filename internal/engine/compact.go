@@ -200,7 +200,7 @@ func (db *DB) compactOnce() error {
 	if len(rewrites) == 0 {
 		cleanupNewSeg()
 		cc := &compactCommit{newSeg: nil, rewrites: nil, oldSegs: candidates}
-		req := &writeRequest{kind: writeKindCompactCommit, compact: cc, reply: make(chan error, 1)}
+		req := &writeRequest{kind: writeKindCompactCommit, compact: cc, reply: make(chan writeResult, 1)}
 		if err := db.submit(req); err != nil {
 			return err
 		}
@@ -241,7 +241,7 @@ func (db *DB) compactOnce() error {
 	//    swap succeeded. The reply channel lives on the writeRequest;
 	//    no separate copy is needed on the compactCommit payload.
 	cc := &compactCommit{newSeg: newSeg, rewrites: rewrites, oldSegs: candidates}
-	req := &writeRequest{kind: writeKindCompactCommit, compact: cc, reply: make(chan error, 1)}
+	req := &writeRequest{kind: writeKindCompactCommit, compact: cc, reply: make(chan writeResult, 1)}
 	if err := db.submit(req); err != nil {
 		// Either the DB closed before the writer accepted the commit, or
 		// the writer rejected it (e.g. manifest write failed). In both

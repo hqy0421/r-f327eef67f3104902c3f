@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"math"
 	"strings"
 	"testing"
 )
@@ -114,6 +115,10 @@ func TestRequestRoundTrip(t *testing.T) {
 		&ReadKeyRangeRequest{Start: []byte("k"), End: []byte("k")}, // equal
 		&PingRequest{},
 		&StatsRequest{},
+		&IncrRequest{Key: []byte("c"), Delta: 1},
+		&IncrRequest{Key: []byte("c"), Delta: -42},
+		&IncrRequest{Key: []byte("big"), Delta: math.MaxInt64},
+		&IncrRequest{Key: []byte("small"), Delta: math.MinInt64},
 	}
 	for _, req := range cases {
 		t.Run(req.Op().String(), func(t *testing.T) {
@@ -172,6 +177,9 @@ func requestsEqual(a, b Request) bool {
 	case *StatsRequest:
 		_, ok := b.(*StatsRequest)
 		return ok
+	case *IncrRequest:
+		br, ok := b.(*IncrRequest)
+		return ok && bytes.Equal(ar.Key, br.Key) && ar.Delta == br.Delta
 	}
 	return false
 }
@@ -257,6 +265,27 @@ func TestDecodeRequestRejectsInvalid(t *testing.T) {
 		}()},
 		{"PING with body", OpPing, []byte{0x01}},
 		{"STATS with body", OpStats, []byte{0x01}},
+		{"INCR truncated klen", OpIncr, []byte{0x00, 0x00}},
+		{"INCR empty key", OpIncr, mustPack(uint32(0))},
+		{"INCR key oversize", OpIncr, mustPack(uint32(MaxKeyLen + 1))},
+		{"INCR missing delta", OpIncr, func() []byte {
+			b := mustPack(uint32(1))
+			b = append(b, 'k')
+			return b
+		}()},
+		{"INCR short delta", OpIncr, func() []byte {
+			b := mustPack(uint32(1))
+			b = append(b, 'k')
+			b = append(b, 0x00, 0x00, 0x00) // only 3 of 8 delta bytes
+			return b
+		}()},
+		{"INCR trailing bytes", OpIncr, func() []byte {
+			b := mustPack(uint32(1))
+			b = append(b, 'k')
+			b = append(b, make([]byte, 8)...)
+			b = append(b, 0xff) // trailing junk
+			return b
+		}()},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -347,6 +376,32 @@ func TestStatsOKRoundTrip(t *testing.T) {
 func TestStatsRejectsWrongSize(t *testing.T) {
 	for _, sz := range []int{0, 1, 8, 15, 17, 32} {
 		_, _, err := DecodeStatsOK(make([]byte, sz))
+		if err == nil {
+			t.Fatalf("size=%d: expected error", sz)
+		}
+	}
+}
+
+func TestIncrOKRoundTrip(t *testing.T) {
+	cases := []int64{0, 1, -1, 42, -42, math.MaxInt64, math.MinInt64}
+	for _, v := range cases {
+		body := EncodeIncrOK(v)
+		if len(body) != 8 {
+			t.Fatalf("INCR body not 8 bytes for %d: %d", v, len(body))
+		}
+		got, err := DecodeIncrOK(body)
+		if err != nil {
+			t.Fatalf("DecodeIncrOK(%d): %v", v, err)
+		}
+		if got != v {
+			t.Fatalf("INCR mismatch: got %d want %d", got, v)
+		}
+	}
+}
+
+func TestIncrRejectsWrongSize(t *testing.T) {
+	for _, sz := range []int{0, 1, 4, 7, 9, 16} {
+		_, err := DecodeIncrOK(make([]byte, sz))
 		if err == nil {
 			t.Fatalf("size=%d: expected error", sz)
 		}

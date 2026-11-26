@@ -96,6 +96,22 @@ func DecodeStatsOK(body []byte) (keyCount, bytesOnDisk uint64, err error) {
 	return binary.BigEndian.Uint64(body[0:8]), binary.BigEndian.Uint64(body[8:16]), nil
 }
 
+// EncodeIncrOK encodes the body of a successful INCR response: an i64
+// new-value in big-endian.
+func EncodeIncrOK(value int64) []byte {
+	buf := make([]byte, 8)
+	binary.BigEndian.PutUint64(buf[0:8], uint64(value))
+	return buf
+}
+
+// DecodeIncrOK parses a successful INCR response body.
+func DecodeIncrOK(body []byte) (int64, error) {
+	if len(body) != 8 {
+		return 0, asProtocolErr("INCR response: expected 8 bytes, got %d", len(body))
+	}
+	return int64(binary.BigEndian.Uint64(body[0:8])), nil
+}
+
 // EncodeRangePage encodes a READKEYRANGE response page body:
 //
 //	u32 pair_count | (u32 klen | key | u32 vlen | val)*

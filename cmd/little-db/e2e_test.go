@@ -197,6 +197,73 @@ func TestE2EBatchStdinNDJSON(t *testing.T) {
 	}
 }
 
+// TestE2EIncr covers the incr subcommand end-to-end: it prints the
+// post-submission total, the counter reads back via get as decimal text,
+// a delete resets it to zero, and bad input exits with the right codes.
+func TestE2EIncr(t *testing.T) {
+	addr := startTestServer(t)
+	mk := func(rest ...string) []string {
+		return append([]string{rest[0], "--addr", addr}, rest[1:]...)
+	}
+
+	out, errb, code := invoke(mk("incr", "hits", "5"), "")
+	if code != exitOK {
+		t.Fatalf("incr 5: code=%d stderr=%q", code, errb)
+	}
+	if strings.TrimSpace(out) != "5" {
+		t.Fatalf("incr 5 stdout = %q want %q", out, "5")
+	}
+
+	out, _, code = invoke(mk("incr", "hits", "-2"), "")
+	if code != exitOK || strings.TrimSpace(out) != "3" {
+		t.Fatalf("incr -2: code=%d out=%q want 3", code, out)
+	}
+
+	// The counter is an ordinary value for get and range.
+	out, _, code = invoke(mk("get", "hits"), "")
+	if code != exitOK || out != "3" {
+		t.Fatalf("get hits: code=%d out=%q want %q", code, out, "3")
+	}
+	out, _, code = invoke(mk("range", "--format", "raw"), "")
+	if code != exitOK || !strings.Contains(out, "hits\t3\n") {
+		t.Fatalf("range: code=%d out=%q", code, out)
+	}
+
+	// Delete then re-increment restarts from zero.
+	if _, errb, code = invoke(mk("delete", "hits"), ""); code != exitOK {
+		t.Fatalf("delete: code=%d stderr=%q", code, errb)
+	}
+	out, _, code = invoke(mk("incr", "hits", "7"), "")
+	if code != exitOK || strings.TrimSpace(out) != "7" {
+		t.Fatalf("incr after delete: code=%d out=%q want 7", code, out)
+	}
+}
+
+// TestE2EIncrErrors pins usage and remote-error exit codes for incr.
+func TestE2EIncrErrors(t *testing.T) {
+	addr := startTestServer(t)
+	const badAddr = "127.0.0.1:1"
+
+	// Bad delta / arity are local usage errors (no dial).
+	for _, args := range [][]string{
+		{"incr", "--addr", badAddr, "k"},
+		{"incr", "--addr", badAddr, "k", "notanint"},
+		{"incr", "--addr", badAddr, "", "1"},
+	} {
+		if _, _, code := invoke(args, ""); code != exitUsage {
+			t.Fatalf("args=%v: code=%d want exitUsage=%d", args, code, exitUsage)
+		}
+	}
+
+	// Non-integer existing value maps to a remote BAD_REQUEST → exitRemoteBad.
+	if _, errb, code := invoke([]string{"put", "--addr", addr, "word", "abc"}, ""); code != exitOK {
+		t.Fatalf("put: code=%d stderr=%q", code, errb)
+	}
+	if _, errb, code := invoke([]string{"incr", "--addr", addr, "word", "1"}, ""); code != exitRemoteBad {
+		t.Fatalf("incr on non-integer: code=%d stderr=%q want exitRemoteBad=%d", code, errb, exitRemoteBad)
+	}
+}
+
 func TestE2EUsageErrors(t *testing.T) {
 	cases := []struct {
 		name string
@@ -206,6 +273,8 @@ func TestE2EUsageErrors(t *testing.T) {
 		{"unknown-subcommand", []string{"frobnicate"}},
 		{"put-missing-value", []string{"put", "k"}},
 		{"get-no-key", []string{"get"}},
+		{"incr-no-key", []string{"incr"}},
+		{"incr-bad-delta", []string{"incr", "k", "x"}},
 		{"range-unknown-format", []string{"range", "--format", "yaml"}},
 		{"batch-no-src", []string{"batch"}},
 	}

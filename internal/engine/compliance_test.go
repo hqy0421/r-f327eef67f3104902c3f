@@ -579,6 +579,11 @@ func TestReq6_APISurfaceComplete(t *testing.T) {
 	if seen != 2 {
 		t.Fatalf("ReadKeyRange: seen=%d want 2", seen)
 	}
+	if v, err := db.Incr([]byte("cnt"), 3); err != nil {
+		t.Fatalf("Incr: %v", err)
+	} else if v != 3 {
+		t.Fatalf("Incr: got %d want 3", v)
+	}
 	stats := db.Stats()
 	if stats.KeyCount == 0 || stats.BytesOnDisk == 0 {
 		t.Fatalf("Stats: %+v (expected non-zero key/byte counts)", stats)

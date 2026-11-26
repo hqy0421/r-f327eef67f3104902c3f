@@ -185,6 +185,40 @@ func TestClientBatch(t *testing.T) {
 	}
 }
 
+func TestClientIncrOK(t *testing.T) {
+	var saw *wire.IncrRequest
+	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
+		saw = req.(*wire.IncrRequest)
+		return [][2]any{okFrame(wire.EncodeIncrOK(11))}
+	})
+	c := newTestClient(t, conn)
+	v, err := c.Incr([]byte("c"), 10)
+	if err != nil {
+		t.Fatalf("Incr: %v", err)
+	}
+	if v != 11 {
+		t.Fatalf("Incr = %d want 11", v)
+	}
+	if string(saw.Key) != "c" || saw.Delta != 10 {
+		t.Fatalf("server saw key=%q delta=%d", saw.Key, saw.Delta)
+	}
+}
+
+func TestClientIncrBadRequestReturnsRemoteError(t *testing.T) {
+	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
+		return [][2]any{errFrame(wire.StatusBadRequest, "engine: counter overflow")}
+	})
+	c := newTestClient(t, conn)
+	_, err := c.Incr([]byte("c"), 1)
+	var re *wire.RemoteError
+	if !errors.As(err, &re) {
+		t.Fatalf("Incr: err = %v (%T), want *wire.RemoteError", err, err)
+	}
+	if re.Status != wire.StatusBadRequest {
+		t.Fatalf("RemoteError status = %v want BAD_REQUEST", re.Status)
+	}
+}
+
 func TestClientReadKeyRangeMultiplePages(t *testing.T) {
 	conn, _ := newMockPair(t, func(req wire.Request) [][2]any {
 		_ = req.(*wire.ReadKeyRangeRequest)

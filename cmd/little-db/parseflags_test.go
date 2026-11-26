@@ -119,6 +119,43 @@ func TestParseFlagsValueLooksLikeDashIsAccepted(t *testing.T) {
 
 // TestParseFlagsBareDashIsPositional preserves the conventional stdin
 // marker behaviour: a bare "-" is not a flag and not a value-stealer.
+// TestParseFlagsNegativeNumberIsPositional pins that a signed decimal
+// token (e.g. an `incr` delta of "-2") is treated as a positional value,
+// not misread as a flag or swallowed by a missing-value check.
+func TestParseFlagsNegativeNumberIsPositional(t *testing.T) {
+	cases := [][]string{
+		{"--addr", "x:1", "hits", "-2"},
+		{"hits", "-2", "--addr", "x:1"},
+		{"hits", "-2"},
+		{"-2"},
+	}
+	for _, args := range cases {
+		fs, addr, _, _ := newTestFlagSet()
+		if err := parseFlags(fs, args); err != nil {
+			t.Fatalf("args=%v: parseFlags: %v", args, err)
+		}
+		wantAddr := "127.0.0.1:4242" // default
+		for i, a := range args {
+			if a == "--addr" && i+1 < len(args) {
+				wantAddr = args[i+1]
+			}
+		}
+		if *addr != wantAddr {
+			t.Fatalf("args=%v: addr got %q want %q", args, *addr, wantAddr)
+		}
+		got := fs.Args()
+		found := false
+		for _, a := range got {
+			if a == "-2" {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("args=%v: positional %v missing -2", args, got)
+		}
+	}
+}
+
 func TestParseFlagsBareDashIsPositional(t *testing.T) {
 	fs, _, _, _ := newTestFlagSet()
 	if err := parseFlags(fs, []string{"--plain", "-"}); err != nil {

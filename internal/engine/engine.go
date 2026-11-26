@@ -50,8 +50,10 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -93,6 +95,17 @@ var (
 	// underlying error (errors.Is) and identify the offending entry index from
 	// the wrapped message.
 	ErrInvalidBatchEntry = errors.New("engine: invalid batch entry")
+
+	// ErrCounterNotInteger is returned by Incr when the key currently holds a
+	// value that is not a base-10 signed 64-bit integer. The existing value is
+	// left untouched. Counters are stored as ordinary decimal-text values, so
+	// an empty value, a JSON blob, or any other bytes all trigger this error.
+	ErrCounterNotInteger = errors.New("engine: counter value is not an integer")
+
+	// ErrCounterOverflow is returned by Incr when applying the delta would
+	// push the counter outside the signed 64-bit range. The existing value is
+	// left untouched.
+	ErrCounterOverflow = errors.New("engine: counter overflow")
 
 	// ErrWritesDisabled is returned by Put / Delete / BatchPut after the
 	// engine has entered a fatal write-disabled state. It is set when a
@@ -180,20 +193,32 @@ const (
 	writeKindDelete
 	writeKindBatch
 	writeKindCompactCommit
+	writeKindIncr
 )
+
+// writeResult is the writer goroutine's reply to one request. For most
+// operations only err is meaningful; writeKindIncr additionally reports the
+// counter value produced by that specific request (the value AFTER its own
+// delta was applied, not a later re-read).
+type writeResult struct {
+	err   error
+	value int64 // post-increment value; meaningful only for writeKindIncr with err == nil
+}
 
 // writeRequest is one in-flight mutating operation sent from a caller
 // goroutine to the writer goroutine. The reply channel has capacity 1 so the
 // writer never blocks publishing a result. For Put/Delete, key/value carry
 // the operands. For Batch, entries carries the whole batch and key/value are
-// unused.
+// unused. For Incr, key and delta carry the operands and the reply's value is
+// the post-increment count.
 type writeRequest struct {
 	kind    writeKind
 	key     []byte
 	value   []byte
+	delta   int64
 	entries []BatchEntry
 	compact *compactCommit // non-nil only for writeKindCompactCommit
-	reply   chan error
+	reply   chan writeResult
 }
 
 // DB is the storage engine handle. Safe for concurrent use.
@@ -656,7 +681,16 @@ func validateKeyValue(key, value []byte) error {
 	return nil
 }
 
-// submit enqueues req and waits for the writer's reply.
+// submit enqueues req and waits for the writer's reply, discarding the
+// per-request value (only Incr consumes it; everything else just needs the
+// error).
+func (db *DB) submit(req *writeRequest) error {
+	res := db.submitResult(req)
+	return res.err
+}
+
+// submitResult enqueues req and waits for the writer's reply, returning the
+// full writeResult so Incr can read the post-increment value.
 //
 // The submitMu read lock is held across both the closed-check and the send
 // on reqCh. Close takes the write lock before publishing closed=true and
@@ -665,11 +699,11 @@ func validateKeyValue(key, value []byte) error {
 // the writer (either via the main loop or via drainAfterClose). This is the
 // contract that lets the caller wait for req.reply unconditionally — a
 // successfully enqueued write never goes unobserved.
-func (db *DB) submit(req *writeRequest) error {
+func (db *DB) submitResult(req *writeRequest) writeResult {
 	db.submitMu.RLock()
 	if db.closed.Load() {
 		db.submitMu.RUnlock()
-		return ErrDBClosed
+		return writeResult{err: ErrDBClosed}
 	}
 	// Fatal write-disable from a prior uncertain manifest publish (see
 	// rotateActive). Reject before enqueue so callers fail fast and the
@@ -678,7 +712,7 @@ func (db *DB) submit(req *writeRequest) error {
 	// gated: any further manifest writes would compound the uncertainty.
 	if db.writesDisabled.Load() {
 		db.submitMu.RUnlock()
-		return ErrWritesDisabled
+		return writeResult{err: ErrWritesDisabled}
 	}
 	db.reqCh <- req
 	db.submitMu.RUnlock()
@@ -697,7 +731,7 @@ func (db *DB) Put(key, value []byte) error {
 		kind:  writeKindPut,
 		key:   key,
 		value: value,
-		reply: make(chan error, 1),
+		reply: make(chan writeResult, 1),
 	}
 	return db.submit(req)
 }
@@ -715,9 +749,54 @@ func (db *DB) Delete(key []byte) error {
 	req := &writeRequest{
 		kind:  writeKindDelete,
 		key:   key,
-		reply: make(chan error, 1),
+		reply: make(chan writeResult, 1),
 	}
 	return db.submit(req)
+}
+
+// Incr atomically adds delta to the integer counter stored at key and returns
+// the total AFTER this increment. It is the read-modify-write primitive for a
+// shared counter: every concurrent Incr on the same key is applied exactly
+// once, and each successful caller observes the running total reflecting its
+// own contribution (not a later re-read that may already include another
+// caller's delta).
+//
+// Semantics:
+//   - A missing key (never written, or deleted) is treated as zero, so the
+//     first Incr on a fresh key returns delta. After a Delete, a subsequent
+//     Incr starts again from zero.
+//   - The current value must parse as a base-10 signed 64-bit integer under
+//     strconv.ParseInt (exactly what Incr itself writes, and what Put stores
+//     if you seed a counter with decimal text). An optional leading '+', '-'
+//     sign is accepted, matching ParseInt; surrounding whitespace, '_'
+//     separators, hex, floats, and an empty value are all rejected with
+//     ErrCounterNotInteger, leaving the value untouched.
+//   - If the result would leave the int64 range, returns ErrCounterOverflow
+//     and leaves the value untouched.
+//   - On success the new total is persisted as an ordinary PUT of its decimal
+//     text, so Get, ReadKeyRange, compaction, and restart all see it as a
+//     normal value. The counter is therefore just a key whose value happens to
+//     be an integer.
+//
+// Atomicity: the read of the current value, the overflow check, the append,
+// and the returned total all happen inside the single writer goroutine, so
+// there is no window between read and write in which a concurrent increment
+// could be lost.
+func (db *DB) Incr(key []byte, delta int64) (int64, error) {
+	if len(key) == 0 {
+		return 0, ErrEmptyKey
+	}
+	if len(key) > maxKeyLen {
+		return 0, ErrKeyTooLarge
+	}
+	req := &writeRequest{
+		kind:  writeKindIncr,
+		key:   key,
+		delta: delta,
+		reply: make(chan writeResult, 1),
+	}
+	res := db.submitResult(req)
+	return res.value, res.err
 }
 
 // BatchPut atomically applies every entry in entries as a single fat record.
@@ -783,7 +862,7 @@ func (db *DB) BatchPut(entries []BatchEntry) error {
 	req := &writeRequest{
 		kind:    writeKindBatch,
 		entries: entries,
-		reply:   make(chan error, 1),
+		reply:   make(chan writeResult, 1),
 	}
 	return db.submit(req)
 }
@@ -841,6 +920,20 @@ func (db *DB) Get(key []byte) ([]byte, error) {
 	if db.closed.Load() {
 		return nil, ErrDBClosed
 	}
+	return db.lookup(key)
+}
+
+// lookup resolves key against the keydir and preads its value under
+// segmentsMu.RLock. Unlike Get it performs no closed-state check: callers
+// that have already passed the closed gate (Get itself, and the writer
+// goroutine's handleIncr) use it directly. Returns ErrKeyNotFound on a miss.
+//
+// Holding segmentsMu.RLock across BOTH the keydir lookup and the pread is
+// what keeps keydir and segments views consistent with handleCompactCommit's
+// atomic swap (see Get). The returned slice is freshly allocated.
+func (db *DB) lookup(key []byte) ([]byte, error) {
+	db.segmentsMu.RLock()
+	defer db.segmentsMu.RUnlock()
 	entry, ok := db.keydir.get(key)
 	if !ok {
 		return nil, ErrKeyNotFound
@@ -1025,13 +1118,13 @@ func (db *DB) writerLoop() {
 // otherwise cause the compactor's caller to roll back a manifest that is
 // already committed on disk and corrupt the on-disk state.
 func (db *DB) processBurst(burst []*writeRequest) {
-	results := make([]error, len(burst))
+	results := make([]writeResult, len(burst))
 	appendedActive := make([]bool, len(burst))
 	anyActive := false
 
 	for i, req := range burst {
-		touchedActive, err := db.handleOne(req)
-		results[i] = err
+		touchedActive, value, err := db.handleOne(req)
+		results[i] = writeResult{err: err, value: value}
 		if err == nil && touchedActive {
 			appendedActive[i] = true
 			anyActive = true
@@ -1048,7 +1141,7 @@ func (db *DB) processBurst(burst []*writeRequest) {
 			wrapped := fmt.Errorf("engine: fsync: %w", err)
 			for i := range results {
 				if appendedActive[i] {
-					results[i] = wrapped
+					results[i] = writeResult{err: wrapped}
 				}
 			}
 		}
@@ -1063,11 +1156,13 @@ func (db *DB) processBurst(burst []*writeRequest) {
 // goroutine; no locks needed for writer-private state. Takes segmentsMu.Lock
 // only when rotating.
 //
-// Returns (appendedActive, err). appendedActive is true iff the request
-// caused bytes to be written to the active segment (and therefore depends
-// on the burst's active-segment fsync for durability). A successful
-// compaction commit, which writes only the manifest, returns false.
-func (db *DB) handleOne(req *writeRequest) (bool, error) {
+// Returns (appendedActive, value, err). appendedActive is true iff the
+// request caused bytes to be written to the active segment (and therefore
+// depends on the burst's active-segment fsync for durability). value is the
+// post-increment counter value for writeKindIncr and 0 otherwise. A
+// successful compaction commit, which writes only the manifest, returns
+// appendedActive=false.
+func (db *DB) handleOne(req *writeRequest) (bool, int64, error) {
 	// Sticky write-disable from a prior uncertain manifest publish.
 	// submit() rejects new arrivals, but a burst already drained from
 	// reqCh bypasses that gate, so every request in the burst must
@@ -1075,15 +1170,19 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 	// further append (or rotation, or compact commit) would compound
 	// the durability uncertainty we already cannot recover from.
 	if db.writesDisabled.Load() {
-		return false, ErrWritesDisabled
+		return false, 0, ErrWritesDisabled
 	}
 	if req.kind == writeKindBatch {
-		return db.handleBatch(req)
+		appended, err := db.handleBatch(req)
+		return appended, 0, err
+	}
+	if req.kind == writeKindIncr {
+		return db.handleIncr(req)
 	}
 	if req.kind == writeKindCompactCommit {
 		// Compact commit has its own durability barrier (writeManifest);
 		// it does not touch the active segment, so appendedActive=false.
-		return false, db.handleCompactCommit(req.compact)
+		return false, 0, db.handleCompactCommit(req.compact)
 	}
 	rec := record{
 		key: req.key,
@@ -1095,7 +1194,7 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 	case writeKindDelete:
 		rec.flag = recordFlagTombstone
 	default:
-		return false, fmt.Errorf("engine: writer: unknown kind %d", req.kind)
+		return false, 0, fmt.Errorf("engine: writer: unknown kind %d", req.kind)
 	}
 
 	// Monotonic timestamp. Owned exclusively by the writer; no lock.
@@ -1111,32 +1210,13 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 	// exceed the threshold (batches will, in 3b.ii).
 	if db.active.size.Load()+int64(rec.encodedSize()) > db.opts.MaxSegmentSize {
 		if err := db.rotateActive(); err != nil {
-			return false, err
+			return false, 0, err
 		}
 	}
 
-	// Grow the reusable encode buffer if needed.
-	need := rec.encodedSize()
-	if cap(db.encBuf) < need {
-		db.encBuf = make([]byte, need)
-	} else {
-		db.encBuf = db.encBuf[:need]
-	}
-	if _, err := rec.encode(db.encBuf); err != nil {
-		return false, err
-	}
-
-	offset, err := db.active.append(db.encBuf)
+	offset, err := db.appendEncoded(&rec)
 	if err != nil {
-		return false, err
-	}
-
-	// Flush bufio so concurrent readers can pread the bytes we just appended.
-	// This is NOT the durability barrier (that is fsync, in processBurst).
-	// It only moves bytes from userspace into the kernel page cache, which is
-	// enough for in-process readAt to observe them.
-	if err := db.active.flush(); err != nil {
-		return false, err
+		return false, 0, err
 	}
 
 	// Update the keydir last, so any concurrent reader that observes the
@@ -1151,7 +1231,7 @@ func (db *DB) handleOne(req *writeRequest) (bool, error) {
 			tstamp:   rec.tstamp,
 		})
 	}
-	return true, nil
+	return true, 0, nil
 }
 
 // handleBatch is the writer-side append path for BatchPut. Same ownership
@@ -1228,6 +1308,110 @@ func (db *DB) handleBatch(req *writeRequest) (bool, error) {
 	}
 	db.keydir.applyBatch(ops)
 	return true, nil
+}
+
+// appendEncoded encodes rec into the reusable write buffer, appends it to the
+// active segment, and flushes bufio so concurrent readers can pread it. Runs
+// only on the writer goroutine. The flush is NOT the durability barrier (that
+// is the burst fsync in processBurst); it only moves bytes into the kernel
+// page cache so in-process readAt observes them. Returns the record's start
+// offset in the segment.
+func (db *DB) appendEncoded(rec *record) (int64, error) {
+	need := rec.encodedSize()
+	if cap(db.encBuf) < need {
+		db.encBuf = make([]byte, need)
+	} else {
+		db.encBuf = db.encBuf[:need]
+	}
+	if _, err := rec.encode(db.encBuf); err != nil {
+		return 0, err
+	}
+	offset, err := db.active.append(db.encBuf)
+	if err != nil {
+		return 0, err
+	}
+	if err := db.active.flush(); err != nil {
+		return 0, err
+	}
+	return offset, nil
+}
+
+// handleIncr is the writer-side append path for Incr. It runs on the writer
+// goroutine, which serialises every mutation, so the read-modify-write is
+// atomic: two concurrent Incr calls on the same key can never both observe
+// the same pre-value and lose an update.
+//
+// Semantics:
+//   - A missing key (never written, or deleted) starts from zero.
+//   - An existing value must parse as a base-10 signed 64-bit integer under
+//     strconv.ParseInt (optional leading sign); anything else returns
+//     ErrCounterNotInteger and leaves the value untouched.
+//   - If the addition would leave the int64 range, returns ErrCounterOverflow
+//     and leaves the value untouched.
+//   - On success the new total is written as a plain decimal-text PUT record
+//     (so Get / ReadKeyRange / compaction / recovery all treat it as an
+//     ordinary value) and returned to this caller. The reply value is
+//     captured here, before any later request in the same burst can change
+//     it, so each successful caller sees the total after its OWN delta.
+//
+// Returns (appendedActive=true, postValue, err) on success.
+func (db *DB) handleIncr(req *writeRequest) (bool, int64, error) {
+	var cur int64
+	existing, err := db.lookup(req.key)
+	switch {
+	case err == nil:
+		v, perr := strconv.ParseInt(string(existing), 10, 64)
+		if perr != nil {
+			return false, 0, fmt.Errorf("%w: key %q holds non-integer value", ErrCounterNotInteger, req.key)
+		}
+		cur = v
+	case errors.Is(err, ErrKeyNotFound):
+		cur = 0
+	default:
+		return false, 0, err
+	}
+
+	// Overflow check without relying on wrapped arithmetic. Adding two int64s
+	// overflows iff they have the same sign and the result's sign differs; do
+	// the check in the wide int64 domain with explicit bounds so a hostile or
+	// extreme delta cannot wrap through to a false negative.
+	if req.delta > 0 && cur > math.MaxInt64-req.delta {
+		return false, 0, fmt.Errorf("%w: %d + %d exceeds int64 max", ErrCounterOverflow, cur, req.delta)
+	}
+	if req.delta < 0 && cur < math.MinInt64-req.delta {
+		return false, 0, fmt.Errorf("%w: %d + %d underflows int64 min", ErrCounterOverflow, cur, req.delta)
+	}
+	next := cur + req.delta
+
+	now := time.Now().UnixNano()
+	if now <= db.lastTstamp {
+		now = db.lastTstamp + 1
+	}
+	db.lastTstamp = now
+
+	value := strconv.AppendInt(nil, next, 10)
+	rec := record{
+		tstamp: now,
+		flag:   recordFlagPut,
+		key:    req.key,
+		value:  value,
+	}
+	if db.active.size.Load()+int64(rec.encodedSize()) > db.opts.MaxSegmentSize {
+		if err := db.rotateActive(); err != nil {
+			return false, 0, err
+		}
+	}
+	offset, err := db.appendEncoded(&rec)
+	if err != nil {
+		return false, 0, err
+	}
+	db.keydir.put(rec.key, keydirEntry{
+		fileID:   db.active.id,
+		valuePos: offset + int64(recordHeaderSize+len(rec.key)),
+		valueLen: uint32(len(rec.value)),
+		tstamp:   rec.tstamp,
+	})
+	return true, next, nil
 }
 
 // rotateActive seals the current active segment and opens a fresh one.

@@ -1,6 +1,6 @@
 // Package main is the little-db CLI binary. It exposes one server
 // subcommand (`serve`) and a set of data-plane subcommands
-// (`put`/`get`/`delete`/`range`/`batch`/`stats`/`ping`) that drive the
+// (`put`/`get`/`delete`/`incr`/`range`/`batch`/`stats`/`ping`) that drive the
 // TCP server over the Go client.
 //
 // Exit codes:
@@ -67,6 +67,8 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 		return runGet(rest, stdout, stderr)
 	case "delete":
 		return runDelete(rest, stderr)
+	case "incr":
+		return runIncr(rest, stdout, stderr)
 	case "range":
 		return runRange(rest, stdout, stderr)
 	case "batch":
@@ -93,6 +95,7 @@ Subcommands:
   put      PUT a key=value
   get      GET a key
   delete   DELETE a key
+  incr     Atomically add DELTA to an integer counter
   range    Stream a key range
   batch    Submit a batch (NDJSON on stdin with "-")
   stats    Print server stats

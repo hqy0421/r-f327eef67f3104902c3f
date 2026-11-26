@@ -23,6 +23,7 @@ day-2 operations (sizing, fsync, restart) see [ops.md](ops.md).
    - [`put`](#put)
    - [`get`](#get)
    - [`delete`](#delete)
+   - [`incr`](#incr)
    - [`range`](#range)
    - [`batch`](#batch)
    - [`stats`](#stats)
@@ -80,6 +81,9 @@ Two escape hatches for positionals that _look_ like flags:
   ```
 - **`-`** by itself is a positional (the conventional "stdin"
   marker used by `batch`), not a flag.
+- **A signed number** like `-2` is a positional value, not a flag
+  (`incr page-views -2` works without `--`). Flag names cannot begin
+  with a digit, so this is unambiguous.
 
 Bool flags (e.g. `--value-stdin`, `--plain`, `--key-hex`) do **not**
 consume the next token; non-bool flags do.
@@ -306,6 +310,52 @@ On success, writes `OK delete key=<klen>` to **stderr** and exits `0`.
 ```bash
 little-db delete user:3
 little-db delete --key-hex deadbeef
+```
+
+---
+
+## `incr`
+
+Atomically add a signed integer `DELTA` to the counter stored at `KEY`
+and print the **resulting total**. This is a single round trip: the
+server serialises it with other writes, so concurrent increments on the
+same key are never lost (no read-then-write-back race).
+
+A missing key starts at `0`. The counter is stored as ordinary decimal
+text, so `get` and `range` show it like any other value. A `delete`
+resets it to zero. Incrementing a key whose existing value is not an
+integer, or whose result would overflow `int64`, fails with exit `3` and
+leaves the stored value unchanged.
+
+### Synopsis
+
+```
+little-db incr [global flags] [--key-hex] KEY DELTA
+```
+
+### Flags
+
+| Flag        | Meaning                                    |
+| ----------- | ------------------------------------------ |
+| `--key-hex` | Treat `KEY` as a hex string and decode it. |
+
+`DELTA` is a base-10 signed `int64` (e.g. `1`, `-1`, `100`). A negative
+`DELTA` is accepted as a positional — it is not mistaken for a flag.
+
+### Output
+
+On success, prints the new total followed by a newline to **stdout** and
+exits `0`.
+
+### Examples
+
+```bash
+little-db incr page-views 1      # → 1 (or the running total + 1)
+little-db incr page-views 5      # → 6
+little-db incr page-views -2     # → 4
+little-db get  page-views        # → 4
+little-db delete page-views      # counter gone …
+little-db incr page-views 1      # → 1 (restarts from zero)
 ```
 
 ---

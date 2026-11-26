@@ -248,6 +248,25 @@ func (c *Client) Stats() (keyCount, bytesOnDisk uint64, err error) {
 	return wire.DecodeStatsOK(body)
 }
 
+// Incr atomically adds delta to the integer counter stored at key and
+// returns the resulting total. A missing key starts at zero. The stored
+// value is ordinary decimal text (e.g. "42"), so Get and range scans
+// observe it like any other value.
+//
+// Returns a *wire.RemoteError with StatusBadRequest if the existing value
+// is not an integer or the result would overflow int64; in either case
+// the stored value is unchanged.
+func (c *Client) Incr(key []byte, delta int64) (int64, error) {
+	status, body, err := c.roundTripUnary(&wire.IncrRequest{Key: key, Delta: delta})
+	if err != nil {
+		return 0, err
+	}
+	if status != wire.StatusOK {
+		return 0, statusToErr(status, body)
+	}
+	return wire.DecodeIncrOK(body)
+}
+
 // ReadKeyRange streams (key, value) pairs in [start, end). Either bound
 // may be nil for open-ended. For each page, pageFn is invoked with the
 // decoded pairs; if pageFn returns false, the stream is abandoned and

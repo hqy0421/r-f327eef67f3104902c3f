@@ -221,6 +221,47 @@ func BenchmarkBatchPut(b *testing.B) {
 }
 
 // ---------------------------------------------------------------------
+// Incr
+// ---------------------------------------------------------------------
+
+// BenchmarkIncr measures the atomic-counter hot path: one keydir lookup,
+// a ParseInt, an append, and a keydir update per call, all serialised on
+// the writer goroutine. Two shapes: one hot key (contended counter) and
+// many distinct counters (so the lookup hits different keydir slots).
+func BenchmarkIncr(b *testing.B) {
+	for _, sync := range []bool{false, true} {
+		name := "async"
+		if sync {
+			name = "sync"
+		}
+		b.Run("single-key/"+name, func(b *testing.B) {
+			db, _ := openBenchDB(b, sync)
+			key := []byte("counter")
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, err := db.Incr(key, 1); err != nil {
+					b.Fatalf("Incr: %v", err)
+				}
+			}
+		})
+		b.Run("distinct-keys/"+name, func(b *testing.B) {
+			db, _ := openBenchDB(b, sync)
+			src := rand.New(rand.NewSource(0xC0FFEE))
+			var keyBuf [16]byte
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				_ = benchKey(keyBuf[:], src.Uint64())
+				if _, err := db.Incr(keyBuf[:], 1); err != nil {
+					b.Fatalf("Incr: %v", err)
+				}
+			}
+		})
+	}
+}
+
+// ---------------------------------------------------------------------
 // ReadKeyRange
 // ---------------------------------------------------------------------
 

@@ -29,6 +29,9 @@
 //	                       slen=0 means "open start"; elen=0 means "open end"
 //	0x06 PING            (empty body)
 //	0x07 STATS           (empty body)
+//	0x08 INCR            u32 klen | key | i64 delta
+//	                       Atomically adds delta to the integer counter at
+//	                       key and returns the new total.
 //
 // Statuses (response tags):
 //
@@ -47,6 +50,7 @@
 //
 //	PUT/DELETE/BATCH/PING: empty
 //	GET:    u32 vlen | val
+//	INCR:   i64 new_value
 //	STATS:  u64 key_count | u64 bytes_on_disk
 //	READKEYRANGE: a stream of frames, each either:
 //	  - a page: status=OK, body = u32 pair_count | (u32 klen|key|u32 vlen|val)*
@@ -116,6 +120,7 @@ const (
 	OpReadKeyRange Op = 0x05
 	OpPing         Op = 0x06
 	OpStats        Op = 0x07
+	OpIncr         Op = 0x08
 )
 
 // String returns a stable name for the opcode, useful for log lines.
@@ -135,6 +140,8 @@ func (o Op) String() string {
 		return "PING"
 	case OpStats:
 		return "STATS"
+	case OpIncr:
+		return "INCR"
 	default:
 		return "UNKNOWN"
 	}

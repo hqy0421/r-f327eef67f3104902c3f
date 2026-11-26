@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -40,6 +41,13 @@ func parseFlags(fs *flag.FlagSet, args []string) error {
 		}
 		if a == "--" {
 			sawDoubleDash = true
+			continue
+		}
+		// A negative number is a value, never a flag: `incr hits -2` must
+		// work without requiring a `--` sentinel. Flag names can't start
+		// with a digit, so this is unambiguous.
+		if isNegativeNumber(a) {
+			positional = append(positional, a)
 			continue
 		}
 		// "-" by itself is the conventional stdin marker, not a flag.
@@ -97,6 +105,19 @@ func needsFlagSentinel(positional []string) bool {
 		}
 	}
 	return false
+}
+
+// isNegativeNumber reports whether tok is a signed decimal number (e.g.
+// "-2", "-1.5"). Such tokens are always positional values, never flags:
+// the stdlib flag syntax has no flag names beginning with a digit, so
+// reordering them as flags would only break legitimate negative values
+// like an `incr` delta.
+func isNegativeNumber(tok string) bool {
+	if len(tok) < 2 || tok[0] != '-' {
+		return false
+	}
+	c := tok[1]
+	return c >= '0' && c <= '9'
 }
 
 // isKnownFlagToken reports whether tok looks like a flag (starts with
@@ -420,6 +441,53 @@ func runDelete(args []string, stderr io.Writer) int {
 		return code
 	}
 	fmt.Fprintf(stderr, "OK delete key=%d\n", len(key))
+	return exitOK
+}
+
+// ---------------------------------------------------------------------
+// incr
+// ---------------------------------------------------------------------
+
+// runIncr atomically adds DELTA to the integer counter at KEY and prints
+// the resulting total to stdout. DELTA is required; use "1" for the common
+// case (the CLI has no magic default because a typo'd delta is worse than
+// a missing argument).
+func runIncr(args []string, stdout, stderr io.Writer) int {
+	fs := flag.NewFlagSet("incr", flag.ContinueOnError)
+	fs.SetOutput(stderr)
+	co := registerConnFlags(fs)
+	keyHex := fs.Bool("key-hex", false, "treat KEY positional as hex")
+	if err := parseFlags(fs, args); err != nil {
+		return exitUsage
+	}
+	if fs.NArg() != 2 {
+		fmt.Fprintln(stderr, "incr: expected KEY DELTA")
+		return exitUsage
+	}
+	key, err := decodeArg(fs.Arg(0), *keyHex, "key")
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return exitUsage
+	}
+	if err := validateKey(key, "key"); err != nil {
+		fmt.Fprintln(stderr, "incr:", err)
+		return exitUsage
+	}
+	delta, err := strconv.ParseInt(fs.Arg(1), 10, 64)
+	if err != nil {
+		fmt.Fprintf(stderr, "incr: delta %q: not a base-10 int64\n", fs.Arg(1))
+		return exitUsage
+	}
+	c, code := dialClient(co, stderr)
+	if code != exitOK {
+		return code
+	}
+	defer c.Close()
+	v, err := c.Incr(key, delta)
+	if err != nil {
+		return classifyErr(err, stderr)
+	}
+	fmt.Fprintf(stdout, "%d\n", v)
 	return exitOK
 }
 

@@ -321,6 +321,8 @@ func reqMeta(req wire.Request) (op string, keyLen, valLen, entries int) {
 		return "ping", 0, 0, 0
 	case *wire.StatsRequest:
 		return "stats", 0, 0, 0
+	case *wire.IncrRequest:
+		return "incr", len(r.Key), 0, 0
 	case *wire.ReadKeyRangeRequest:
 		return "range", len(r.Start) + len(r.End), 0, 0
 	default:
@@ -432,6 +434,13 @@ func (s *Server) dispatchOnce(conn net.Conn, req wire.Request) (wire.Status, err
 	case *wire.StatsRequest:
 		st := s.db.Stats()
 		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), wire.EncodeStatsOK(st.KeyCount, st.BytesOnDisk))
+
+	case *wire.IncrRequest:
+		v, err := s.db.Incr(r.Key, r.Delta)
+		if err != nil {
+			return s.writeEngineErr(conn, err)
+		}
+		return wire.StatusOK, s.writeFrame(conn, uint8(wire.StatusOK), wire.EncodeIncrOK(v))
 
 	case *wire.ReadKeyRangeRequest:
 		return s.handleRange(conn, r)
@@ -574,6 +583,12 @@ func classifyEngineErr(err error) (wire.Status, string) {
 		// These shouldn't normally fire — wire validation rejects the
 		// same conditions earlier. Defensive mapping for the case
 		// where wire limits are looser than engine limits.
+		return wire.StatusBadRequest, err.Error()
+	case errors.Is(err, engine.ErrCounterNotInteger),
+		errors.Is(err, engine.ErrCounterOverflow):
+		// Client-visible failures that are the caller's fault: the key
+		// holds a non-integer value, or the delta would overflow int64.
+		// The engine leaves the stored value untouched.
 		return wire.StatusBadRequest, err.Error()
 	default:
 		return wire.StatusInternal, err.Error()

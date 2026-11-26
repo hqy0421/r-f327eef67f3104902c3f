@@ -169,8 +169,68 @@ func TestServerEndToEnd(t *testing.T) {
 	}
 }
 
-// --- 2. Shutdown drains in-flight ---------------------------------------
+// TestServerIncr covers the INCR opcode end-to-end: a fresh key starts at
+// zero, deltas accumulate, the response carries the post-value, GET sees
+// the counter as ordinary text, and the error cases map to BAD_REQUEST
+// without desynchronizing the connection.
+func TestServerIncr(t *testing.T) {
+	_, addr := startServer(t, nil)
+	conn := dial(t, addr)
 
+	incr := func(delta int64) (wire.Status, int64) {
+		st, body := roundTrip(t, conn, &wire.IncrRequest{Key: []byte("c"), Delta: delta})
+		if st != wire.StatusOK {
+			return st, 0
+		}
+		v, err := wire.DecodeIncrOK(body)
+		if err != nil {
+			t.Fatalf("DecodeIncrOK: %v", err)
+		}
+		return st, v
+	}
+
+	if st, v := incr(5); st != wire.StatusOK || v != 5 {
+		t.Fatalf("first INCR: status=%v value=%d, want OK/5", st, v)
+	}
+	if st, v := incr(-2); st != wire.StatusOK || v != 3 {
+		t.Fatalf("second INCR: status=%v value=%d, want OK/3", st, v)
+	}
+	// The counter is visible through GET as decimal text.
+	st, body := roundTrip(t, conn, &wire.GetRequest{Key: []byte("c")})
+	if st != wire.StatusOK {
+		t.Fatalf("GET: %v", st)
+	}
+	val, _ := wire.DecodeGetOK(body)
+	if string(val) != "3" {
+		t.Fatalf("GET counter = %q, want %q", val, "3")
+	}
+
+	// Non-integer existing value → BAD_REQUEST, value preserved.
+	st, _ = roundTrip(t, conn, &wire.PutRequest{Key: []byte("bad"), Value: []byte("nope")})
+	if st != wire.StatusOK {
+		t.Fatalf("PUT bad: %v", st)
+	}
+	st, _ = roundTrip(t, conn, &wire.IncrRequest{Key: []byte("bad"), Delta: 1})
+	if st != wire.StatusBadRequest {
+		t.Fatalf("INCR on non-integer: got %v want BAD_REQUEST", st)
+	}
+
+	// Overflow → BAD_REQUEST, and the connection still works.
+	st, _ = roundTrip(t, conn, &wire.PutRequest{Key: []byte("max"), Value: []byte("9223372036854775807")})
+	if st != wire.StatusOK {
+		t.Fatalf("PUT max: %v", st)
+	}
+	st, _ = roundTrip(t, conn, &wire.IncrRequest{Key: []byte("max"), Delta: 1})
+	if st != wire.StatusBadRequest {
+		t.Fatalf("INCR overflow: got %v want BAD_REQUEST", st)
+	}
+	// Still usable after the error responses.
+	if st, v := incr(1); st != wire.StatusOK || v != 4 {
+		t.Fatalf("INCR after errors: status=%v value=%d, want OK/4", st, v)
+	}
+}
+
+// --- 2. Shutdown drains in-flight ---------------------------------------
 func TestServerShutdownDrainsInflight(t *testing.T) {
 	srv, addr := startServer(t, nil)
 	conn := dial(t, addr)
